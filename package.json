@@ -1,0 +1,81 @@
+{
+  "name": "opencode-sidebar",
+  "displayName": "OpenCode Sidebar",
+  "description": "Run OpenCode directly in the VS Code sidebar",
+  "version": "1.0.0",
+  "main": "./dist/extension.js",
+  "engines": {
+    "vscode": "^1.109.0"
+  },
+  "publisher": "opencode",
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run build-extension && npm run build-webview",
+    "watch": "npm run watch-extension & npm run watch-webview",
+    "package": "npm run compile",
+    "build-extension": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --external:node-pty --format=cjs --platform=node",
+    "watch-extension": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --external:node-pty --format=cjs --platform=node --watch",
+    "build-webview": "esbuild src/webview/main.ts --bundle --outfile=dist/webview.js --format=iife --platform=browser",
+    "watch-webview": "esbuild src/webview/main.ts --bundle --outfile=dist/webview.js --format=iife --platform=browser --watch"
+  },
+  "keywords": [],
+  "author": "Antigravity",
+  "license": "ISC",
+  "dependencies": {
+    "@vscode/webview-ui-toolkit": "^1.4.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "node-pty": "^1.1.0"
+  },
+  "devDependencies": {
+    "@fontsource/google-sans-code": "^5.2.3",
+    "@types/node": "^25.3.2",
+    "@types/vscode": "^1.109.0",
+    "@xterm/addon-webgl": "^0.19.0",
+    "esbuild": "^0.27.3",
+    "typescript": "^5.9.3",
+    "vsce": "^2.15.0"
+  },
+  "activationEvents": [
+    "onView:opencode-sidebar-view"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "opencode-sidebar.start",
+        "title": "Start OpenCode",
+        "icon": {
+          "light": "resources/icon.svg",
+          "dark": "resources/icon.svg"
+        }
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "opencode-sidebar.start",
+          "group": "navigation",
+          "when": "true"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "auxiliarybar": [
+        {
+          "id": "opencode-sidebar",
+          "title": "OpenCode",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "opencode-sidebar": [
+        {
+          "type": "webview",
+          "id": "opencode-sidebar-view",
+          "name": "opencode"
+        }
+      ]
+    }
+  }
+}
