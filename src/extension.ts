@@ -1,8 +1,44 @@
-import { ExtensionContext, Uri, WebviewViewProvider, WebviewView, WebviewViewResolveContext, CancellationToken, Webview, workspace, window, commands } from 'vscode';
+import { ExtensionContext, Uri, WebviewViewProvider, WebviewView, WebviewViewResolveContext, CancellationToken, Webview, workspace, window, commands, TextDocumentContentProvider, TabInputTextDiff, FileSystemWatcher } from 'vscode';
 import * as os from 'os';
 import * as pty from 'node-pty';
+import { FileSnapshotManager } from './FileSnapshotManager';
+import { DiffViewProvider, DIFF_VIEW_URI_SCHEME } from './DiffViewProvider';
+
+// Shared instances
+const snapshotManager = new FileSnapshotManager();
+let diffViewProvider: DiffViewProvider;
 
 export function activate(context: ExtensionContext) {
+    diffViewProvider = new DiffViewProvider(snapshotManager);
+
+    // Register virtual document provider for diff left side
+    const diffContentProvider = new class implements TextDocumentContentProvider {
+        provideTextDocumentContent(uri: Uri): string {
+            // Read from snapshot cache using absolute file path
+            return snapshotManager.getSnapshot(uri.fsPath) ?? "";
+        }
+    };
+    context.subscriptions.push(
+        workspace.registerTextDocumentContentProvider(DIFF_VIEW_URI_SCHEME, diffContentProvider)
+    );
+
+    // Register revert command
+    context.subscriptions.push(
+        commands.registerCommand('opencode-sidebar.revertFile', async () => {
+            const activeTab = window.tabGroups.activeTabGroup.activeTab;
+            if (activeTab && activeTab.input instanceof TabInputTextDiff) {
+                const diffInput = activeTab.input as TabInputTextDiff;
+                if (diffInput.original.scheme === DIFF_VIEW_URI_SCHEME) {
+                    // It's our diff view, revert the modified side
+                    await diffViewProvider.revertFile(diffInput.modified.fsPath);
+                }
+            } else if (window.activeTextEditor) {
+                // Fallback: try to revert currently active editor
+                await diffViewProvider.revertFile(window.activeTextEditor.document.uri.fsPath);
+            }
+        })
+    );
+
     const provider = new OpencodeSidebarProvider(context.extensionUri);
 
     context.subscriptions.push(
@@ -28,6 +64,7 @@ class OpencodeSidebarProvider implements WebviewViewProvider {
     public static readonly viewType = 'opencode-sidebar-view';
     private _view?: WebviewView;
     private _ptyProcess?: pty.IPty;
+    private _watcher?: FileSystemWatcher;
 
     constructor(
         private readonly _extensionUri: Uri,
@@ -50,10 +87,10 @@ class OpencodeSidebarProvider implements WebviewViewProvider {
         webviewView.webview.html = this._getHtmlForWebview(webviewView.webview);
 
         // When the webview tells us it's ready, set up the PTY
-        webviewView.webview.onDidReceiveMessage(data => {
+        webviewView.webview.onDidReceiveMessage(async data => {
             switch (data.type) {
                 case 'terminal.ready': {
-                    this._setupPty(webviewView.webview, data.cols || 80, data.rows || 30);
+                    await this._setupPty(webviewView.webview, data.cols || 80, data.rows || 30);
                     break;
                 }
                 case 'terminal.input': {
@@ -80,14 +117,26 @@ class OpencodeSidebarProvider implements WebviewViewProvider {
                 this._ptyProcess.kill();
                 this._ptyProcess = undefined;
             }
+            if (this._watcher) {
+                this._watcher.dispose();
+                this._watcher = undefined;
+            }
+            diffViewProvider.dispose();
+            snapshotManager.clear();
         });
     }
 
-    private _setupPty(webview: Webview, cols: number, rows: number) {
+    private async _setupPty(webview: Webview, cols: number, rows: number) {
         // Kill existing pty if present
         if (this._ptyProcess) {
             this._ptyProcess.kill();
         }
+        if (this._watcher) {
+            this._watcher.dispose();
+            this._watcher = undefined;
+        }
+        diffViewProvider.dispose();
+        snapshotManager.clear();
 
         const shell = os.platform() === 'win32' ? 'powershell.exe' : 'bash';
         
@@ -95,6 +144,39 @@ class OpencodeSidebarProvider implements WebviewViewProvider {
         if (workspace.workspaceFolders && workspace.workspaceFolders.length > 0) {
             cwd = workspace.workspaceFolders[0].uri.fsPath;
         }
+
+        // 1. Start snapshot asynchronously
+        snapshotManager.takeWorkspaceSnapshot(cwd);
+
+        // 2. Setup watcher
+        this._watcher = workspace.createFileSystemWatcher('**/*');
+        
+        this._watcher.onDidChange(uri => {
+            if (!snapshotManager.isReady) return;
+            if (diffViewProvider.isIgnored(uri.fsPath)) return;
+            if (!snapshotManager.isPathEligible(uri.fsPath)) return;
+
+            // Show diff
+            diffViewProvider.handleFileChange(uri.fsPath);
+        });
+
+        this._watcher.onDidCreate(uri => {
+            if (!snapshotManager.isReady) return;
+            if (diffViewProvider.isIgnored(uri.fsPath)) return;
+            if (!snapshotManager.isPathEligible(uri.fsPath)) return;
+
+            diffViewProvider.handleFileChange(uri.fsPath);
+        });
+
+        this._watcher.onDidDelete(uri => {
+            if (!snapshotManager.isReady) return;
+            if (diffViewProvider.isIgnored(uri.fsPath)) return;
+            
+            // If the deleted file existed in our snapshot, mark it
+            if (snapshotManager.hasSnapshot(uri.fsPath)) {
+                diffViewProvider.markDeleted(uri.fsPath);
+            }
+        });
 
         try {
             // Initialize node-pty

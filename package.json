@@ -2,7 +2,7 @@
   "name": "opencode-sidebar",
   "displayName": "OpenCode Sidebar",
   "description": "Run OpenCode directly in the VS Code sidebar",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "main": "./dist/extension.js",
   "engines": {
     "vscode": "^1.109.0"
@@ -48,6 +48,11 @@
           "light": "resources/icon.svg",
           "dark": "resources/icon.svg"
         }
+      },
+      {
+        "command": "opencode-sidebar.revertFile",
+        "title": "Revert OpenCode Changes",
+        "icon": "$(discard)"
       }
     ],
     "menus": {
@@ -56,6 +61,11 @@
           "command": "opencode-sidebar.start",
           "group": "navigation",
           "when": "true"
+        },
+        {
+          "command": "opencode-sidebar.revertFile",
+          "group": "navigation",
+          "when": "isInDiffEditor"
         }
       ]
     },
