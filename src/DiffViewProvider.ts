@@ -3,16 +3,59 @@ import * as path from 'path';
 import { FileSnapshotManager } from './FileSnapshotManager';
 
 export const DIFF_VIEW_URI_SCHEME = 'opencode-diff';
+type DiffUriKind = 'original' | 'deleted';
+type DiffEditorMode = 'current' | 'deleted';
+const ORIGINAL_DIFF_AUTHORITY = 'original';
+const DELETED_DIFF_AUTHORITY = 'deleted';
 
 export class DiffViewProvider {
     private _openDiffs: Set<string> = new Set();
+    private _openDiffModes: Map<string, DiffEditorMode> = new Map();
     private _ignorePaths: Set<string> = new Set();
     private _debounceTimers: Map<string, NodeJS.Timeout> = new Map();
     private _deletedFiles: Set<string> = new Set();
+    private _createdFiles: Set<string> = new Set();
+    private readonly _disposables: vscode.Disposable[] = [];
 
     constructor(
         private readonly _snapshotManager: FileSnapshotManager,
-    ) { }
+    ) {
+        this._disposables.push(
+            vscode.window.tabGroups.onDidChangeTabs((event) => {
+                for (const tab of event.closed) {
+                    const trackedPath = DiffViewProvider.getTrackedFilePathFromTab(tab);
+                    if (trackedPath) {
+                        this._openDiffs.delete(trackedPath);
+                        this._openDiffModes.delete(trackedPath);
+                    }
+                }
+            }),
+        );
+    }
+
+    static isManagedDiffInput(input: unknown): input is vscode.TabInputTextDiff {
+        return input instanceof vscode.TabInputTextDiff
+            && (
+                input.original.scheme === DIFF_VIEW_URI_SCHEME
+                || input.modified.scheme === DIFF_VIEW_URI_SCHEME
+            );
+    }
+
+    static getTrackedFilePath(uri: vscode.Uri): string | undefined {
+        if (uri.scheme !== DIFF_VIEW_URI_SCHEME || !uri.query) {
+            return undefined;
+        }
+
+        return path.resolve(uri.query);
+    }
+
+    static getDiffUriKind(uri: vscode.Uri): DiffUriKind | undefined {
+        if (uri.scheme !== DIFF_VIEW_URI_SCHEME) {
+            return undefined;
+        }
+
+        return uri.authority === DELETED_DIFF_AUTHORITY ? 'deleted' : 'original';
+    }
 
     /**
      * Open a diff editor for the given file path.
@@ -21,42 +64,39 @@ export class DiffViewProvider {
      */
     async showDiff(filePath: string): Promise<void> {
         const normalised = path.resolve(filePath);
+        const fileName = path.basename(normalised);
+        const hasSnapshot = this._snapshotManager.hasSnapshot(normalised);
+        const isTrackedNewFile = this._createdFiles.has(normalised);
 
-        // Already open - VS Code will auto-refresh the right side
-        if (this._openDiffs.has(normalised)) {
+        if (!hasSnapshot && !isTrackedNewFile) {
+            return;
+        }
+
+        const leftUri = DiffViewProvider.createDiffUri(normalised, 'original');
+        const rightUri = vscode.Uri.file(normalised);
+        const title = hasSnapshot
+            ? `${fileName}: Original -> OpenCode's Changes`
+            : `${fileName}: New File (OpenCode)`;
+
+        this._deletedFiles.delete(normalised);
+        await this._openDiff(normalised, leftUri, rightUri, title, 'current');
+    }
+
+    /**
+     * Open a diff editor showing that a tracked file was deleted.
+     */
+    async showDeletedDiff(filePath: string): Promise<void> {
+        const normalised = path.resolve(filePath);
+        if (!this._snapshotManager.hasSnapshot(normalised)) {
             return;
         }
 
         const fileName = path.basename(normalised);
-        const hasSnapshot = this._snapshotManager.hasSnapshot(normalised);
+        const leftUri = DiffViewProvider.createDiffUri(normalised, 'original');
+        const rightUri = DiffViewProvider.createDiffUri(normalised, 'deleted');
+        const title = `${fileName}: Original -> Deleted`;
 
-        // Build the left-side URI (virtual, read-only)
-        const leftUri = vscode.Uri.from({
-            scheme: DIFF_VIEW_URI_SCHEME,
-            path: normalised,
-        });
-
-        // Right side is the real file on disk
-        const rightUri = vscode.Uri.file(normalised);
-
-        const title = hasSnapshot
-            ? `${fileName}: Original ↔ OpenCode's Changes`
-            : `${fileName}: New File (OpenCode)`;
-
-        this._openDiffs.add(normalised);
-
-        try {
-            await vscode.commands.executeCommand(
-                'vscode.diff',
-                leftUri,
-                rightUri,
-                title,
-                { preserveFocus: true },
-            );
-        } catch (e) {
-            console.error('DiffViewProvider: failed to open diff', e);
-            this._openDiffs.delete(normalised);
-        }
+        await this._openDiff(normalised, leftUri, rightUri, title, 'deleted');
     }
 
     /**
@@ -66,33 +106,28 @@ export class DiffViewProvider {
      */
     async revertFile(filePath: string): Promise<void> {
         const normalised = path.resolve(filePath);
-
-        // Mark as ignored so the Watcher won't re-trigger a diff
         this._ignorePaths.add(normalised);
 
         try {
             const originalContent = this._snapshotManager.getSnapshot(normalised);
 
             if (originalContent !== undefined) {
-                // File existed before - restore original content
                 const uri = vscode.Uri.file(normalised);
                 const encoder = new TextEncoder();
                 await vscode.workspace.fs.writeFile(uri, encoder.encode(originalContent));
             } else {
-                // New file created by opencode - delete it
                 const uri = vscode.Uri.file(normalised);
                 try {
                     await vscode.workspace.fs.delete(uri);
                 } catch {
-                    // File may already be deleted
+                    // File may already be deleted.
                 }
             }
 
-            // Close the diff tab
+            this._createdFiles.delete(normalised);
+            this._deletedFiles.delete(normalised);
             await this._closeDiffTab(normalised);
         } finally {
-            // Remove the ignore flag after a short delay
-            // (to let the Watcher event pass through)
             setTimeout(() => {
                 this._ignorePaths.delete(normalised);
             }, 1000);
@@ -117,6 +152,7 @@ export class DiffViewProvider {
             const encoder = new TextEncoder();
             await vscode.workspace.fs.writeFile(uri, encoder.encode(originalContent));
             this._deletedFiles.delete(normalised);
+            await this._closeDiffTab(normalised);
         } finally {
             setTimeout(() => {
                 this._ignorePaths.delete(normalised);
@@ -133,17 +169,12 @@ export class DiffViewProvider {
     }
 
     /**
-     * Record that a file has been deleted by opencode.
+     * Record that a new file was created in this session before diffing it.
      */
-    markDeleted(filePath: string): void {
-        this._deletedFiles.add(path.resolve(filePath));
-    }
-
-    /**
-     * Check if a file was deleted during this session.
-     */
-    wasDeleted(filePath: string): boolean {
-        return this._deletedFiles.has(path.resolve(filePath));
+    handleFileCreate(filePath: string): void {
+        const normalised = path.resolve(filePath);
+        this._createdFiles.add(normalised);
+        this.handleFileChange(normalised);
     }
 
     /**
@@ -152,33 +183,79 @@ export class DiffViewProvider {
      */
     handleFileChange(filePath: string): void {
         const normalised = path.resolve(filePath);
+        this._deletedFiles.delete(normalised);
 
-        // Clear any existing timer for this file
         const existing = this._debounceTimers.get(normalised);
         if (existing) {
             clearTimeout(existing);
         }
 
-        // Set a new debounced timer
         const timer = setTimeout(() => {
             this._debounceTimers.delete(normalised);
-            this.showDiff(normalised);
+
+            if (!this._snapshotManager.hasSnapshot(normalised) && !this._createdFiles.has(normalised)) {
+                return;
+            }
+
+            void this.showDiff(normalised);
         }, 500);
 
         this._debounceTimers.set(normalised, timer);
     }
 
     /**
-     * Clean up: clear all timers and state.
+     * Handle a file deletion event.
+     * Existing files open a deleted diff; transient new files simply clear state.
      */
-    dispose(): void {
+    handleFileDelete(filePath: string): void {
+        const normalised = path.resolve(filePath);
+        this._deletedFiles.add(normalised);
+
+        const existing = this._debounceTimers.get(normalised);
+        if (existing) {
+            clearTimeout(existing);
+        }
+
+        const timer = setTimeout(() => {
+            this._debounceTimers.delete(normalised);
+
+            if (!this._snapshotManager.hasSnapshot(normalised)) {
+                this._createdFiles.delete(normalised);
+                this._deletedFiles.delete(normalised);
+                void this._closeDiffTab(normalised);
+                return;
+            }
+
+            void this.showDeletedDiff(normalised);
+        }, 100);
+
+        this._debounceTimers.set(normalised, timer);
+    }
+
+    /**
+     * Reset per-session state while keeping event subscriptions alive.
+     */
+    reset(): void {
         for (const timer of this._debounceTimers.values()) {
             clearTimeout(timer);
         }
         this._debounceTimers.clear();
         this._openDiffs.clear();
+        this._openDiffModes.clear();
         this._ignorePaths.clear();
         this._deletedFiles.clear();
+        this._createdFiles.clear();
+    }
+
+    /**
+     * Dispose all state and listeners.
+     */
+    dispose(): void {
+        this.reset();
+
+        while (this._disposables.length > 0) {
+            this._disposables.pop()?.dispose();
+        }
     }
 
     // ---- private ----
@@ -188,19 +265,73 @@ export class DiffViewProvider {
      */
     private async _closeDiffTab(filePath: string): Promise<void> {
         this._openDiffs.delete(filePath);
+        this._openDiffModes.delete(filePath);
+        const tabsToClose: vscode.Tab[] = [];
 
-        // Find and close the diff tab
         for (const group of vscode.window.tabGroups.all) {
             for (const tab of group.tabs) {
-                if (tab.input instanceof vscode.TabInputTextDiff) {
-                    const diffInput = tab.input as vscode.TabInputTextDiff;
-                    // Check if the modified (right) side matches our file
-                    if (path.resolve(diffInput.modified.fsPath) === filePath) {
-                        await vscode.window.tabGroups.close(tab);
-                        return;
-                    }
+                const trackedPath = DiffViewProvider.getTrackedFilePathFromTab(tab);
+                if (trackedPath === filePath) {
+                    tabsToClose.push(tab);
                 }
             }
         }
+
+        if (tabsToClose.length > 0) {
+            await vscode.window.tabGroups.close(tabsToClose, true);
+        }
+    }
+
+    private async _openDiff(
+        filePath: string,
+        leftUri: vscode.Uri,
+        rightUri: vscode.Uri,
+        title: string,
+        mode: DiffEditorMode,
+    ): Promise<void> {
+        if (this._openDiffs.has(filePath)) {
+            if (this._openDiffModes.get(filePath) === mode) {
+                return;
+            }
+
+            await this._closeDiffTab(filePath);
+        }
+
+        this._openDiffs.add(filePath);
+        this._openDiffModes.set(filePath, mode);
+
+        try {
+            await vscode.commands.executeCommand(
+                'vscode.diff',
+                leftUri,
+                rightUri,
+                title,
+                { preserveFocus: true },
+            );
+        } catch (e) {
+            console.error('DiffViewProvider: failed to open diff', e);
+            this._openDiffs.delete(filePath);
+            this._openDiffModes.delete(filePath);
+        }
+    }
+
+    private static createDiffUri(filePath: string, kind: DiffUriKind): vscode.Uri {
+        const normalised = path.resolve(filePath);
+
+        return vscode.Uri.from({
+            scheme: DIFF_VIEW_URI_SCHEME,
+            authority: kind === 'deleted' ? DELETED_DIFF_AUTHORITY : ORIGINAL_DIFF_AUTHORITY,
+            path: `/${path.basename(normalised)}`,
+            query: normalised,
+        });
+    }
+
+    private static getTrackedFilePathFromTab(tab: vscode.Tab): string | undefined {
+        if (!DiffViewProvider.isManagedDiffInput(tab.input)) {
+            return undefined;
+        }
+
+        return DiffViewProvider.getTrackedFilePath(tab.input.original)
+            ?? DiffViewProvider.getTrackedFilePath(tab.input.modified);
     }
 }

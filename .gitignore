@@ -5,3 +5,4 @@ out/
 *.vsix
 .DS_Store
 *.log
+cline-main/

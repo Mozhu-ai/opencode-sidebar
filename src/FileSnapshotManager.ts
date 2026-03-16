@@ -21,7 +21,9 @@ const MAX_FILE_SIZE = 1 * 1024 * 1024; // 1MB
 
 export class FileSnapshotManager {
     private _snapshots: Map<string, string> = new Map();
+    private _knownFiles: Set<string> = new Set();
     private _ready = false;
+    private _snapshotRunId = 0;
 
     /**
      * Whether the snapshot process has completed.
@@ -34,15 +36,23 @@ export class FileSnapshotManager {
      * Walk the workspace directory and cache all eligible source files.
      */
     async takeWorkspaceSnapshot(cwd: string): Promise<void> {
-        this._snapshots.clear();
+        const runId = ++this._snapshotRunId;
+        const nextSnapshots: Map<string, string> = new Map();
+        const nextKnownFiles: Set<string> = new Set();
         this._ready = false;
 
         try {
-            await this._walk(cwd);
+            await this._walk(cwd, nextSnapshots, nextKnownFiles, runId);
         } catch (e) {
             console.error('FileSnapshotManager: error taking snapshot', e);
         }
 
+        if (runId !== this._snapshotRunId) {
+            return;
+        }
+
+        this._snapshots = nextSnapshots;
+        this._knownFiles = nextKnownFiles;
         this._ready = true;
         console.log(`FileSnapshotManager: snapshot complete, ${this._snapshots.size} files cached`);
     }
@@ -52,7 +62,6 @@ export class FileSnapshotManager {
      * Returns undefined if the file was not in the snapshot (e.g. new file).
      */
     getSnapshot(filePath: string): string | undefined {
-        // Normalise the path to handle different separators
         const normalised = path.resolve(filePath);
         return this._snapshots.get(normalised);
     }
@@ -66,10 +75,21 @@ export class FileSnapshotManager {
     }
 
     /**
+     * Check whether a file existed when the workspace snapshot was taken,
+     * even if we did not keep its full contents.
+     */
+    hasKnownPath(filePath: string): boolean {
+        const normalised = path.resolve(filePath);
+        return this._knownFiles.has(normalised);
+    }
+
+    /**
      * Clear all cached snapshots.
      */
     clear(): void {
+        this._snapshotRunId++;
         this._snapshots.clear();
+        this._knownFiles.clear();
         this._ready = false;
     }
 
@@ -93,12 +113,21 @@ export class FileSnapshotManager {
 
     // ---- private ----
 
-    private async _walk(dir: string): Promise<void> {
+    private async _walk(
+        dir: string,
+        snapshots: Map<string, string>,
+        knownFiles: Set<string>,
+        runId: number,
+    ): Promise<void> {
+        if (runId !== this._snapshotRunId) {
+            return;
+        }
+
         let entries;
         try {
             entries = await fs.readdir(dir, { withFileTypes: true });
         } catch {
-            return; // permission denied, etc.
+            return;
         }
 
         const tasks: Promise<void>[] = [];
@@ -108,30 +137,44 @@ export class FileSnapshotManager {
 
             if (entry.isDirectory()) {
                 if (!IGNORED_DIRS.has(entry.name)) {
-                    tasks.push(this._walk(fullPath));
+                    tasks.push(this._walk(fullPath, snapshots, knownFiles, runId));
                 }
             } else if (entry.isFile()) {
                 const ext = path.extname(entry.name).toLowerCase();
                 if (BINARY_EXTENSIONS.has(ext)) {
                     continue;
                 }
-                tasks.push(this._readAndCache(fullPath));
+                tasks.push(this._readAndCache(fullPath, snapshots, knownFiles, runId));
             }
         }
 
         await Promise.all(tasks);
     }
 
-    private async _readAndCache(filePath: string): Promise<void> {
+    private async _readAndCache(
+        filePath: string,
+        snapshots: Map<string, string>,
+        knownFiles: Set<string>,
+        runId: number,
+    ): Promise<void> {
+        if (runId !== this._snapshotRunId) {
+            return;
+        }
+
         try {
             const stat = await fs.stat(filePath);
+            const normalised = path.resolve(filePath);
+            knownFiles.add(normalised);
             if (stat.size > MAX_FILE_SIZE) {
                 return;
             }
             const content = await fs.readFile(filePath, 'utf-8');
-            this._snapshots.set(path.resolve(filePath), content);
+            if (runId !== this._snapshotRunId) {
+                return;
+            }
+            snapshots.set(normalised, content);
         } catch {
-            // File may have been deleted between readdir and stat/read
+            // File may have been deleted between readdir and stat/read.
         }
     }
 }
